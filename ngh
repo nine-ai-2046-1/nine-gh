@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+OGH_USER="${OGH_USER:-GIT_USER_NAME}"
+
+die() {
+  echo "ogh: $*" >&2
+  exit 1
+}
+
+get_token() {
+  gh auth token --user "$OGH_USER" 2>/dev/null ||
+    die "Cannot get GitHub token for account '$OGH_USER'"
+}
+
+run_gh() {
+  local token
+  token="$(get_token)"
+
+  GH_TOKEN="$token" gh "$@"
+}
+
+bind_git_credentials() {
+  local repo_dir="${1:-.}"
+
+  git -C "$repo_dir" rev-parse --git-dir >/dev/null 2>&1 ||
+    die "'$repo_dir' is not a Git repository"
+
+  # Reset inherited/global credential helpers for this repository.
+  git -C "$repo_dir" config --local credential.helper ""
+
+  # Use this specific gh account whenever Git needs HTTPS credentials.
+  git -C "$repo_dir" config --local --add credential.helper \
+    "!f() {
+      if [ \"\$1\" = get ]; then
+        echo \"username=$OGH_USER\"
+        echo \"password=\$(gh auth token --user '$OGH_USER')\"
+      fi
+    }; f"
+
+  echo "Git credentials bound to GitHub account: $OGH_USER"
+}
+
+unbind_git_credentials() {
+  git rev-parse --git-dir >/dev/null 2>&1 ||
+    die "Not inside a Git repository"
+
+  git config --local --unset-all credential.helper 2>/dev/null || true
+
+  echo "Git credential binding removed."
+}
+
+show_whoami() {
+  local token
+  token="$(get_token)"
+
+  local login
+  login="$(
+    GH_TOKEN="$token" gh api user --jq '.login'
+  )"
+
+  echo "ogh account: $login"
+
+  if git rev-parse --git-dir >/dev/null 2>&1; then
+    echo
+    echo "Repository credential configuration:"
+    git config --local --get-all credential.helper || echo "(not bound)"
+  fi
+}
+
+clone_repo() {
+  # Determine the destination directory.
+  #
+  # Supports the normal common cases:
+  #   ogh repo clone owner/repo
+  #   ogh repo clone owner/repo my-folder
+
+  local repo="${1:-}"
+
+  [ -n "$repo" ] ||
+    die "Usage: ogh repo clone OWNER/REPO [DIRECTORY]"
+
+  local destination=""
+
+  if [ "$#" -ge 2 ] && [[ "${2:-}" != -* ]]; then
+    destination="$2"
+  else
+    destination="${repo##*/}"
+    destination="${destination%.git}"
+  fi
+
+  run_gh repo clone "$@"
+
+  if [ ! -d "$destination/.git" ]; then
+    echo "ogh: Clone succeeded but cannot determine cloned repository directory." >&2
+    echo "ogh: Git credential binding was not applied." >&2
+    return 0
+  fi
+
+  bind_git_credentials "$destination"
+}
+
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
+
+[ "$#" -gt 0 ] || {
+  cat <<EOF
+Usage:
+  ogh <gh arguments>
+
+Examples:
+  ogh pr list
+  ogh issue list
+  ogh repo list
+  ogh repo clone OWNER/REPO
+  ogh api user
+
+Additional commands:
+  ogh auth whoami
+  ogh auth bind
+  ogh auth unbind
+
+Current account:
+  $OGH_USER
+EOF
+  exit 0
+}
+
+case "${1:-}" in
+
+  auth)
+    case "${2:-}" in
+
+      whoami)
+        show_whoami
+        ;;
+
+      bind)
+        bind_git_credentials "."
+        ;;
+
+      unbind)
+        unbind_git_credentials
+        ;;
+
+      *)
+        die "Usage: ogh auth {whoami|bind|unbind}"
+        ;;
+
+    esac
+    ;;
+
+  repo)
+    if [ "${2:-}" = "clone" ]; then
+      shift 2
+      clone_repo "$@"
+    else
+      run_gh "$@"
+    fi
+    ;;
+
+  *)
+    run_gh "$@"
+    ;;
+
+esac
